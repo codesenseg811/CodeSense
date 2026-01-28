@@ -6,6 +6,7 @@ const connectDB = require("./db");
 const express = require("express");
 const cors = require("cors");
 const axios = require("axios");
+const generateToken = require("./middleware/generateToken");
 connectDB();
 const Login = require("./models/User.js");
 const User_history = require("./models/History.js");
@@ -51,10 +52,17 @@ const adminHistoryCounter = new client.Counter({
 // Load environment variables BEFORE any service initialization
 require("dotenv").config();
 
+// Environment helpers
+const isProduction = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
+
 const bcrypt = require("bcrypt");
+const { OAuth2Client } = require("google-auth-library");
 
 const app = express();
 app.use(express.json());
+
+// Initialize Google OAuth Client
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 // Generate a 6-digit OTP
 function generateOtp() {
@@ -154,7 +162,8 @@ app.use(cors({
     origin:[ 
         "http://localhost:5502",
         "http://127.0.0.1:5502",
-        "https://code-sense-one.vercel.app"
+        "https://code-sense-one.vercel.app",
+        "http://code-sense-one.vercel.app"
     ],
     credentials: true,
 }));
@@ -167,16 +176,219 @@ app.use(cors({
 //     next();
 // });
 
-// Session config
-app.set("trust proxy", 1);
+// ===== DEV ENDPOINT: Create test user (for local testing only) =====
+app.post('/dev/create-test-user', async (req, res) => {
+  const { username, password, email } = req.body;
+
+  if (!username || !password || !email) {
+    return res.status(400).json({ message: "Username, password, and email are required" });
+  }
+
+  try {
+    // Check if user already exists
+    const existingUser = await Login.findOne({
+      $or: [{ username }, { email }]
+    });
+
+    if (existingUser) {
+      return res.status(400).json({ message: "User already exists" });
+    }
+
+    // Hash password
+    const hashed = await bcrypt.hash(password, 10);
+
+    // Create user
+    const user = await Login.create({
+      email,
+      username,
+      displayName: username,
+      password: hashed,
+      preferredLanguage: "Auto",
+      role: "user"
+    });
+
+    return res.json({
+      message: "Test user created successfully",
+      user: {
+        username: user.username,
+        email: user.email,
+        role: user.role
+      }
+    });
+  } catch (err) {
+    console.error('Test user creation error:', err.message);
+    return res.status(500).json({ message: "Failed to create test user", error: err.message });
+  }
+});
+
+// ===== DEV ENDPOINT: Create test user with query params =====
+app.get('/dev/create-user/:username/:password/:email', async (req, res) => {
+  const { username, password, email } = req.params;
+
+  if (!username || !password || !email) {
+    return res.status(400).json({ message: "Missing parameters" });
+  }
+
+  try {
+    // Check if user already exists
+    const existingUser = await Login.findOne({
+      $or: [{ username }, { email }]
+    });
+
+    if (existingUser) {
+      return res.status(400).json({ message: "User already exists" });
+    }
+
+    // Hash password
+    const hashed = await bcrypt.hash(password, 10);
+
+    // Create user
+    const user = await Login.create({
+      email,
+      username,
+      displayName: username,
+      password: hashed,
+      preferredLanguage: "Auto",
+      role: "user"
+    });
+
+    return res.json({
+      message: "Test user created successfully",
+      username: user.username,
+      email: user.email
+    });
+  } catch (err) {
+    console.error('Test user creation error:', err.message);
+    return res.status(500).json({ message: "Failed to create test user", error: err.message });
+  }
+});
 
 // Function to register all session-dependent routes
-// Called AFTER session middleware is initialized
+// Called AFTER session middleware is initialized (so req.session is available)
 function registerSessionRoutes(app) {
   // Test session endpoint
   app.get("/test-session", (req, res) => {
     req.session.test = "working";
     res.json({ session: req.session });
+  });
+
+  // ===== LOGIN ENDPOINT (session + JWT) =====
+  // Creates both a JWT (for frontend) and a server-side session (for /me, settings, history, etc.)
+  app.post('/login', async (req, res) => {
+    const { username, password } = req.body;
+
+    try {
+      const user = await Login.findOne({ username });
+      if (!user) return res.status(404).json({ message: "Username not found" });
+
+      const isMatch = await bcrypt.compare(password, user.password);
+      if (!isMatch) return res.status(400).json({ message: "Incorrect password" });
+
+      // PROMETHEUS: increment login counter here
+      loginCounter.inc({ user_type: user.role || 'user' }, 1);
+
+      // Establish server-side session (used by /me, settings, history, admin APIs)
+      req.session.user = {
+        username: user.username,
+        email: user.email,
+        role: user.role,
+        displayName: user.displayName || user.username,
+        preferredLanguage: user.preferredLanguage || "Auto"
+      };
+      req.session.createdAt = Date.now();
+
+      const token = generateToken(user);
+
+      const respond = () => res.json({
+        token,
+        username: user.username,
+        email: user.email,
+        role: user.role,
+        displayName: user.displayName || user.username,
+        preferredLanguage: user.preferredLanguage || "Auto"
+      });
+
+      if (typeof req.session.save === 'function') {
+        return req.session.save(() => respond());
+      }
+
+      return respond();
+    } catch (err) {
+      console.error('Login error:', err.message);
+      return res.status(500).json({ message: "Server error during login" });
+    }
+  });
+
+  // ===== GOOGLE OAUTH ENDPOINT =====
+  app.post("/auth/google", async (req, res) => {
+    const { credential } = req.body; // Google JWT
+
+    if (!credential) {
+      return res.status(400).json({ message: "Missing Google credential" });
+    }
+
+    try {
+      // 1. Verify Google token
+      const ticket = await googleClient.verifyIdToken({
+        idToken: credential,
+        audience: process.env.GOOGLE_CLIENT_ID
+      });
+
+      const payload = ticket.getPayload();
+      const { sub: googleId, email, name, picture } = payload;
+      const derivedUsername = (email && email.split("@")[0]) || googleId;
+      const derivedDisplayName = name || derivedUsername;
+
+      // 2. Check if user already exists
+      let user = await Login.findOne({ email });
+
+      // 3. If new → create user
+      if (!user) {
+        user = await Login.create({
+          email,
+          username: derivedUsername,
+          displayName: derivedDisplayName,
+          preferredLanguage: "Auto",
+          googleId,
+          picture,
+          role: "user",
+          password: null
+        });
+      }
+
+      // Attach session as well so /me works
+      req.session.user = {
+        username: user.username,
+        email: user.email,
+        role: user.role,
+        displayName: user.displayName || user.username,
+        preferredLanguage: user.preferredLanguage || "Auto"
+      };
+      req.session.createdAt = Date.now();
+
+      // 5. Create your own JWT
+      const token = generateToken(user);
+
+      const respond = () => res.json({
+        message: "Google login successful",
+        token,
+        username: user.username,
+        email: user.email,
+        role: user.role,
+        displayName: user.displayName || user.username,
+        preferredLanguage: user.preferredLanguage || "Auto"
+      });
+
+      if (typeof req.session.save === 'function') {
+        return req.session.save(() => respond());
+      }
+
+      return respond();
+
+    } catch (err) {
+      console.error("Google auth error:", err);
+      return res.status(400).json({ message: "Google authentication failed" });
+    }
   });
 
   // STEP 1: user submits email+username+password, we send OTP and store data in Redis (temporary)
@@ -311,108 +523,6 @@ function registerSessionRoutes(app) {
     } catch (e) {
       console.log(e);
       return res.status(500).json({ message: "Unable to create account", error: e.message });
-    }
-  });
-
-  // Login endpoint
-  app.post('/login', async (req, res) => {
-    const { username, password } = req.body;
-
-    const user = await Login.findOne({ username });
-    if (!user) return res.status(404).json({ message: "Username not found" });
-
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) return res.status(400).json({ message: "Incorrect password" });
-
-    // Keep your Redis session
-    req.session.user = {
-      username: user.username,
-      email: user.email,
-      role: user.role,
-      displayName: user.displayName || user.username,
-      preferredLanguage: user.preferredLanguage || "Auto"
-    };
-
-    // PROMETHEUS: increment login counter here
-    loginCounter.inc({ user_type: user.role || 'user' }, 1);
-    req.session.createdAt = Date.now();
-
-    const token = generateToken(user);
-
-    req.session.save(() => {
-      return res.json({
-        token,
-        username: user.username,
-        email: user.email,
-        role: user.role,
-        displayName: user.displayName || user.username,
-        preferredLanguage: user.preferredLanguage || "Auto"
-      });
-    });
-  });
-
-  // Google OAuth endpoint
-  app.post("/auth/google", async (req, res) => {
-    const { credential } = req.body; // Google JWT
-
-    if (!credential) {
-      return res.status(400).json({ message: "Missing Google credential" });
-    }
-
-    try {
-      // 1. Verify Google token
-      const ticket = await googleClient.verifyIdToken({
-        idToken: credential,
-        audience: process.env.GOOGLE_CLIENT_ID
-      });
-
-      const payload = ticket.getPayload();
-      const { sub: googleId, email, name, picture } = payload;
-      const derivedUsername = (email && email.split("@")[0]) || googleId;
-      const derivedDisplayName = name || derivedUsername;
-
-      // 2. Check if user already exists
-      let user = await Login.findOne({ email });
-
-      // 3. If new → create user
-      if (!user) {
-        user = await Login.create({
-          email,
-          username: derivedUsername,
-          displayName: derivedDisplayName,
-          preferredLanguage: "Auto",
-          googleId,
-          picture,
-          role: "user",
-          password: null
-        });
-      }
-
-      // 4. Create session in Redis
-      req.session.user = {
-        username: user.username,
-        email: user.email,
-        role: user.role,
-        displayName: user.displayName || user.username,
-        preferredLanguage: user.preferredLanguage || "Auto"
-      };
-
-      // 5. Create your own JWT
-      const token = generateToken(user);
-
-      return res.json({
-        message: "Google login successful",
-        token,
-        username: user.username,
-        email: user.email,
-        role: user.role,
-        displayName: user.displayName || user.username,
-        preferredLanguage: user.preferredLanguage || "Auto"
-      });
-
-    } catch (err) {
-      console.error("Google auth error:", err);
-      return res.status(400).json({ message: "Google authentication failed" });
     }
   });
 
@@ -869,6 +979,9 @@ async function loadUserFromSession(req) {
   return userDoc;
 }
 
+// Create a flag to track when session middleware is ready
+let sessionMiddlewareReady = false;
+
 // Delay session middleware initialization until Redis is ready
 redisClient.once("ready", () => {
   console.log("Initializing express-session middleware...");
@@ -879,23 +992,21 @@ redisClient.once("ready", () => {
     resave: false,
     saveUninitialized: false,
     cookie: {
-      secure: true,           // REQUIRED for Render (HTTPS)
+      // In production (Render/Vercel) we must use secure, sameSite 'none'
+      // but for local HTTP development cookies must NOT be secure
+      secure: isProduction,
       httpOnly: true,
-      sameSite: 'none',       // REQUIRED for Vercel -> Render communication
+      sameSite: isProduction ? 'none' : 'lax',
       maxAge: 24 * 60 * 60 * 1000
     }
   }));
   
+  sessionMiddlewareReady = true;
   console.log("express-session middleware initialized with Redis store");
   
   // Register all session-dependent routes AFTER middleware is initialized
   registerSessionRoutes(app);
 });
-
-const generateToken = require("./middleware/generateToken");
-
-const { OAuth2Client } = require("google-auth-library");
-const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 // Non-session route (no req.session used)
 app.post("/api/explain", async (req, res) => {
