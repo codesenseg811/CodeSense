@@ -84,6 +84,8 @@ const Redis = require("ioredis");
 const Bull = require("bull");
 
 let redisReady = false;
+// Fallback store for pending OTPs in local development when Redis isn't available
+const pendingOtps = new Map();
 
 // Validate Redis URL is set from environment (Render internal)
 if (!process.env.REDIS_URL) {
@@ -395,13 +397,8 @@ function registerSessionRoutes(app) {
     }
   });
 
-  // STEP 1: user submits email+username+password, we send OTP and store data in Redis (temporary)
+  // STEP 1: user submits email+username+password, we send OTP and store data temporarily
   app.post('/register/request-otp', async (req, res) => {
-    // Guard: ensure Redis is ready before using it
-    if (!redisReady) {
-      return res.status(503).json({ message: "Redis not ready, try again" });
-    }
-
     const { email, username, password } = req.body;
 
     if (!email || !username || !password) {
@@ -422,18 +419,32 @@ function registerSessionRoutes(app) {
 
       const key = `pending_user:${email.toLowerCase()}`;
 
-      // Store pending user + OTP in Redis for 5 minutes
-      await redisClient.set(
-        key,
-        JSON.stringify({
+      if (redisReady) {
+        // Store pending user + OTP in Redis for 5 minutes (production path)
+        await redisClient.set(
+          key,
+          JSON.stringify({
+            email: email.toLowerCase(),
+            username,
+            passwordHash: hashed,
+            otp
+          }),
+          'EX',
+          300 // 300 seconds = 5 minutes
+        );
+      } else if (!isProduction) {
+        // Local dev fallback: store OTP in memory for 5 minutes
+        pendingOtps.set(key, {
           email: email.toLowerCase(),
           username,
           passwordHash: hashed,
-          otp
-        }),
-        'EX',
-        300 // 300 seconds = 5 minutes
-      );
+          otp,
+          expiresAt: Date.now() + 300 * 1000
+        });
+      } else {
+        // In production, if Redis isn't ready, fail fast
+        return res.status(503).json({ message: "Signup temporarily unavailable. Please try again later." });
+      }
 
       // Send OTP email
       await transporter.sendMail({
@@ -457,11 +468,6 @@ function registerSessionRoutes(app) {
 
   // STEP 2: user sends email+username+otp, we verify and create account in Mongo
   app.post('/register', async (req, res) => {
-    // Guard: ensure Redis is ready before using it
-    if (!redisReady) {
-      return res.status(503).json({ message: "Redis not ready, try again" });
-    }
-
     const { email, username, otp } = req.body;
 
     if (!email || !username || !otp) {
@@ -470,13 +476,26 @@ function registerSessionRoutes(app) {
 
     try {
       const key = `pending_user:${email.toLowerCase()}`;
-      const pendingJson = await redisClient.get(key);
+      let pending = null;
 
-      if (!pendingJson) {
-        return res.status(400).json({ message: "No pending signup found or OTP expired. Please sign up again." });
+      if (redisReady) {
+        const pendingJson = await redisClient.get(key);
+        if (pendingJson) {
+          pending = JSON.parse(pendingJson);
+        }
+      } else if (!isProduction) {
+        // Local dev fallback: read from in-memory store
+        const entry = pendingOtps.get(key) || null;
+        if (entry && entry.expiresAt && entry.expiresAt > Date.now()) {
+          pending = entry;
+        }
+      } else {
+        return res.status(503).json({ message: "Signup temporarily unavailable. Please try again later." });
       }
 
-      const pending = JSON.parse(pendingJson);
+      if (!pending) {
+        return res.status(400).json({ message: "No pending signup found or OTP expired. Please sign up again." });
+      }
 
       // Ensure email + username match what we stored
       if (
@@ -495,7 +514,11 @@ function registerSessionRoutes(app) {
         $or: [{ email: email.toLowerCase() }, { username }]
       });
       if (existingUser) {
-        await redisClient.del(key);
+        if (redisReady) {
+          await redisClient.del(key);
+        } else if (!isProduction) {
+          pendingOtps.delete(key);
+        }
         return res.status(400).json({ message: "Email or username already registered" });
       }
 
@@ -510,7 +533,11 @@ function registerSessionRoutes(app) {
       });
 
       // Clear temp data
-      await redisClient.del(key);
+      if (redisReady) {
+        await redisClient.del(key);
+      } else if (!isProduction) {
+        pendingOtps.delete(key);
+      }
 
       // PROMETHEUS: increment registration counter here
       registrationCounter.inc();
@@ -988,31 +1015,49 @@ async function loadUserFromSession(req) {
 // Create a flag to track when session middleware is ready
 let sessionMiddlewareReady = false;
 
-// Delay session middleware initialization until Redis is ready
-redisClient.once("ready", () => {
-  console.log("Initializing express-session middleware...");
-  
+if (isProduction) {
+  // In production, wait for Redis and use Redis-backed sessions
+  redisClient.once("ready", () => {
+    console.log("Initializing express-session middleware with Redis store...");
+
+    app.use(session({
+      store: new RedisStore({ client: redisClient }),
+      secret: process.env.JWT_SECRET,
+      resave: false,
+      saveUninitialized: false,
+      cookie: {
+        secure: true,
+        httpOnly: true,
+        sameSite: 'none',
+        maxAge: 24 * 60 * 60 * 1000
+      }
+    }));
+
+    sessionMiddlewareReady = true;
+    console.log("express-session middleware initialized with Redis store");
+
+    // Register all session-dependent routes AFTER middleware is initialized
+    registerSessionRoutes(app);
+  });
+} else {
+  // Local development: use in-memory session store so login works even without Redis
+  console.log("Development mode: using in-memory session store (no Redis dependency).");
+
   app.use(session({
-    store: new RedisStore({ client: redisClient }),
-    secret:  process.env.JWT_SECRET,
+    secret: process.env.JWT_SECRET,
     resave: false,
     saveUninitialized: false,
     cookie: {
-      // In production (Render/Vercel) we must use secure, sameSite 'none'
-      // but for local HTTP development cookies must NOT be secure
-      secure: isProduction,
+      secure: false,
       httpOnly: true,
-      sameSite: isProduction ? 'none' : 'lax',
+      sameSite: 'lax',
       maxAge: 24 * 60 * 60 * 1000
     }
   }));
-  
+
   sessionMiddlewareReady = true;
-  console.log("express-session middleware initialized with Redis store");
-  
-  // Register all session-dependent routes AFTER middleware is initialized
   registerSessionRoutes(app);
-});
+}
 
 // Non-session route (no req.session used)
 app.post("/api/explain", async (req, res) => {
