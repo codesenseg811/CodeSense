@@ -2,11 +2,15 @@ const dns = require('dns');
 dns.setDefaultResultOrder('ipv4first'); // Force IPv4
 console.log("✅ IPv4 Force Enabled: Fix for Google Timeout Active");
 
+// Load environment variables BEFORE any service initialization
+require("dotenv").config();
+
 const connectDB = require("./db");
 const express = require("express");
 const cors = require("cors");
 const axios = require("axios");
 const generateToken = require("./middleware/generateToken");
+const nodemailer = require("nodemailer");
 connectDB();
 const Login = require("./models/User.js");
 const User_history = require("./models/History.js");
@@ -14,11 +18,16 @@ const EmailHistory = require("./models/EmailHistory.js");
 const ModelSettings = require("./models/ModelSettings.js");
 const client = require('prom-client');
 
-// Brevo API Setup
-const SibApiV3Sdk = require('sib-api-v3-sdk');
-const defaultClient = SibApiV3Sdk.ApiClient.instance;
-const apiKey = defaultClient.authentications['api-key'];
-apiKey.apiKey = process.env.BREVO_API_KEY;
+// SMTP / Nodemailer setup (used for OTP and bulk email)
+const transporter = nodemailer.createTransport({
+  host: process.env.SMTP_HOST,
+  port: Number(process.env.SMTP_PORT) || 587,
+  secure: false,
+  auth: {
+    user: process.env.SMTP_USER,
+    pass: process.env.SMTP_PASS,
+  },
+});
 
 client.collectDefaultMetrics({ prefix: 'code3sense_' });
 
@@ -49,8 +58,6 @@ const adminHistoryCounter = new client.Counter({
   help: 'Total number of admin history actions',
   labelNames: ['action'],
 });
-// Load environment variables BEFORE any service initialization
-require("dotenv").config();
 
 // Environment helpers
 const isProduction = process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
@@ -123,22 +130,19 @@ const emailQueue = new Bull('email-queue', {
   }
 });
 
-// Define email queue worker with Brevo API
+// Define email queue worker using SMTP (nodemailer)
 emailQueue.process(async (job) => {
   const { email, subject, message } = job.data;
-  
+
   try {
-    const transactionalEmailsApi = new SibApiV3Sdk.TransactionalEmailsApi();
-    const sendSmtpEmail = new SibApiV3Sdk.SendSmtpEmail();
-    
-    sendSmtpEmail.subject = subject;
-    sendSmtpEmail.htmlContent = `<p>${message.replace(/\n/g, '<br>')}</p>`;
-    sendSmtpEmail.sender = { email: 'codesenseg811@gmail.com', name: 'Code Sense' };
-    sendSmtpEmail.to = [{ email: email }];
-    
-    await transactionalEmailsApi.sendTransacEmail(sendSmtpEmail);
-    
-    console.log(`✓ Email sent to ${email} via Brevo`);
+    await transporter.sendMail({
+      from: `${process.env.SMTP_FROM_NAME || 'Code Sense'} <${process.env.SMTP_USER}>`,
+      to: email,
+      subject,
+      html: `<p>${String(message || '').replace(/\n/g, '<br>')}</p>`,
+    });
+
+    console.log(`✓ Email sent to ${email} via SMTP`);
     return { success: true, email };
   } catch (error) {
     console.error(`❌ Failed to send email to ${email}:`, error.message);
@@ -726,9 +730,11 @@ function registerSessionRoutes(app) {
       try {
         await EmailHistory.create({
           subject: subject,
-          recipients: emailList.length + " users",  // Save count like "5 users"
-          sentDate: new Date(),
-          status: "sent"
+          recipients: emailList,              // store actual recipient emails
+          recipientsCount: emailList.length,  // numeric count for UI
+          sentAt: new Date(),                // matches EmailHistory schema
+          status: "sent",
+          sentBy: req.session?.user?.username || 'admin'
         });
         console.log(`✓ Email history saved for ${emailList.length} users`);
       } catch (historyErr) {
